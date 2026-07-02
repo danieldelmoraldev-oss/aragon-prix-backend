@@ -1,0 +1,353 @@
+import express from 'express';
+import http from 'http';
+import { Server } from 'socket.io';
+import mongoose from 'mongoose';
+import dotenv from 'dotenv';
+// NUEVAS IMPORTACIONES PARA LAS IMÁGENES:
+import multer from 'multer';
+import cors from 'cors';
+import path from 'path';
+
+// Cargar las variables del archivo .env
+dotenv.config();
+
+const app = express();
+const server = http.createServer(app);
+
+// Habilitar CORS para peticiones HTTP normales (para el futuro panel de admin)
+app.use(cors());
+// Permitir que el servidor entienda datos JSON en las peticiones
+app.use(express.json()); 
+
+// Hacer que la carpeta 'uploads' sea pública para que React pueda ver las fotos
+app.use('/uploads', express.static('uploads'));
+
+// =========================================
+// CONFIGURACIÓN DE MULTER (Subida de imágenes)
+// =========================================
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    // Las fotos irán a la carpeta que acabamos de crear
+    cb(null, 'uploads/'); 
+  },
+  filename: (req, file, cb) => {
+    // Le ponemos la fecha en milisegundos delante al nombre del archivo
+    // Esto evita que si subes dos fotos que se llamen "plaza.jpg", una machaque a la otra
+    cb(null, Date.now() + '-' + file.originalname.replace(/\s+/g, '-'));
+  }
+});
+
+const upload = multer({ storage });
+
+// RUTA PARA RECIBIR LA IMAGEN DESDE EL PANEL DE ADMINISTRADOR
+app.post('/api/upload', upload.single('image'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No se ha subido ninguna imagen' });
+  }
+  
+  // Le devolvemos al frontend la ruta donde se ha guardado la foto
+  // Ejemplo: /uploads/1691234567-mifiesta.jpg
+  res.json({ imageUrl: `/uploads/${req.file.filename}` });
+});
+
+const io = new Server(server, {
+  cors: { origin: "*", methods: ["GET", "POST"] }
+});
+
+// =========================================
+// 1. CONEXIÓN A MONGODB ATLAS
+// =========================================
+mongoose.connect(process.env.MONGO_URI)
+  .then(() => console.log('🟢 Conectado a MongoDB Atlas'))
+  .catch(err => console.error('🔴 Error conectando a Mongo:', err));
+
+// =========================================
+// 2. MODELOS DE LA BASE DE DATOS
+// =========================================
+
+// Modelo para los Partidos (Ahora con imágenes, fases y estado)
+const matchSchema = new mongoose.Schema({
+  id: Number,
+  round: String, // 'dieciseisavos', 'octavos', 'cuartos', 'semis', 'final'
+  status: { type: String, default: 'active' }, // 'active' (se puede votar), 'frozen' (tiempo acabado), 'completed' (pasó de ronda)
+  
+  teamA: String,
+  teamA_image: { type: String, default: '' }, // Guardaremos la URL de la foto
+  votesA: { type: Number, default: 0 },
+  
+  teamB: String,
+  teamB_image: { type: String, default: '' },
+  votesB: { type: Number, default: 0 }
+});
+const Match = mongoose.model('Match', matchSchema);
+
+// Modelo para registrar quién vota (Anti-trampas por IP)
+const voteSchema = new mongoose.Schema({
+  matchId: Number,
+  userIp: String,
+  teamVoted: String
+});
+const Vote = mongoose.model('Vote', voteSchema);
+
+// NUEVO: Modelo para la Configuración Global (El temporizador y la ronda actual)
+const configSchema = new mongoose.Schema({
+  key: { type: String, unique: true }, // Usaremos 'global_settings'
+  currentRound: String, // Para decirle al frontend qué fase mostrar
+  timerEndDate: Date    // La fecha en la que se acaba la cuenta atrás
+});
+const Config = mongoose.model('Config', configSchema);
+
+// =========================================
+// 3. INICIALIZAR DATOS (Si la BD está vacía)
+// =========================================
+async function initDB() {
+  // Inicializar Partidos
+  const countMatches = await Match.countDocuments();
+  if (countMatches === 0) {
+    console.log('⚙️ Creando los 16 partidos de dieciseisavos (32 pueblos) en la BD...');
+    const initialMatches = [];
+    let idCounter = 1;
+    for (let i = 1; i <= 32; i += 2) {
+      initialMatches.push({
+        id: idCounter++,
+        round: 'dieciseisavos',
+        status: 'active',
+        teamA: `Pueblo ${i}`,
+        teamB: `Pueblo ${i + 1}`,
+        votesA: 0,
+        votesB: 0
+      });
+    }
+    await Match.insertMany(initialMatches);
+    console.log('✅ Partidos iniciales creados.');
+  }
+
+  // Inicializar Configuración Global
+  const countConfig = await Config.countDocuments();
+  if (countConfig === 0) {
+    console.log('⚙️ Creando configuración global...');
+    await Config.create({
+      key: 'global_settings',
+      currentRound: 'dieciseisavos',
+      // Por defecto, ponemos que el temporizador acabe en 7 días
+      timerEndDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) 
+    });
+    console.log('✅ Configuración creada.');
+  }
+}
+initDB();
+// =========================================
+// RUTAS API PARA EL PANEL DE ADMINISTRADOR
+// =========================================
+
+// Leer todos los partidos
+app.get('/api/matches', async (req, res) => {
+  try {
+    const matches = await Match.find().sort({ id: 1 });
+    res.json(matches);
+  } catch (error) {
+    res.status(500).json({ error: 'Error cargando partidos' });
+  }
+});
+
+// Guardar cambios en un partido (Nombres y Fotos)
+app.put('/api/matches/:id', async (req, res) => {
+  try {
+    const matchId = req.params.id;
+    const { teamA, teamB, teamA_image, teamB_image } = req.body;
+    
+    // Actualizamos la base de datos
+    const updatedMatch = await Match.findOneAndUpdate(
+      { id: matchId },
+      { teamA, teamB, teamA_image, teamB_image },
+      { new: true } // Esto hace que nos devuelva el documento ya actualizado
+    );
+    
+    // ¡Avisamos a la web pública de que hay cambios para que se actualice sola!
+    io.emit('matchUpdate', updatedMatch);
+    
+    res.json(updatedMatch);
+  } catch (error) {
+    res.status(500).json({ error: 'Error guardando el partido' });
+  }
+});
+// =========================================
+// RUTAS PARA CONFIGURACIÓN Y FASES
+// =========================================
+
+// Obtener la configuración global (para ver el tiempo y la ronda actual)
+app.get('/api/config', async (req, res) => {
+  try {
+    const config = await Config.findOne({ key: 'global_settings' });
+    res.json(config);
+  } catch (error) {
+    res.status(500).json({ error: 'Error al cargar configuración' });
+  }
+});
+
+// Actualizar el temporizador (o ponerlo a 0)
+app.put('/api/config/timer', async (req, res) => {
+  try {
+    const { timerEndDate } = req.body;
+    const config = await Config.findOneAndUpdate(
+      { key: 'global_settings' },
+      { timerEndDate },
+      { new: true }
+    );
+    // Avisamos a todos los usuarios conectados del nuevo tiempo
+    io.emit('timerUpdate', config.timerEndDate);
+    res.json(config);
+  } catch (error) {
+    res.status(500).json({ error: 'Error actualizando el temporizador' });
+  }
+});
+
+// AVANZAR DE FASE MÁGICAMENTE
+app.post('/api/config/advance', async (req, res) => {
+  try {
+    const config = await Config.findOne({ key: 'global_settings' });
+    const currentRound = config.currentRound;
+    
+    // Obtenemos los partidos activos de la ronda actual
+    const currentMatches = await Match.find({ round: currentRound, status: 'active' }).sort({ id: 1 });
+    
+    if (currentMatches.length === 0) {
+      return res.status(400).json({ error: 'No hay partidos activos para avanzar' });
+    }
+
+    const orderOfRounds = ['dieciseisavos', 'octavos', 'cuartos', 'semifinales', 'final'];
+    const currentRoundIndex = orderOfRounds.indexOf(currentRound);
+    
+    if (currentRoundIndex >= orderOfRounds.length - 1) {
+      return res.status(400).json({ error: 'Ya estamos en la final' });
+    }
+    const nextRound = orderOfRounds[currentRoundIndex + 1];
+
+    // 1. Congelar los partidos actuales
+    await Match.updateMany({ round: currentRound }, { status: 'finished' });
+
+    // 2. Calcular ganadores y generar los nuevos cruces
+    const newMatches = [];
+    // Calculamos el ID para los nuevos partidos (el último ID + 1)
+    let nextId = currentMatches[currentMatches.length - 1].id + 1;
+
+    for (let i = 0; i < currentMatches.length; i += 2) {
+      const match1 = currentMatches[i];
+      const match2 = currentMatches[i + 1];
+      
+      // Si por lo que sea hay impares (no debería), paramos
+      if (!match2) break; 
+
+      // Determinar ganadores (si hay empate, pasa el A por defecto, o puedes meter lógica de desempate)
+      const winner1 = match1.votesA >= match1.votesB 
+        ? { team: match1.teamA, img: match1.teamA_image } 
+        : { team: match1.teamB, img: match1.teamB_image };
+        
+      const winner2 = match2.votesA >= match2.votesB 
+        ? { team: match2.teamA, img: match2.teamA_image } 
+        : { team: match2.teamB, img: match2.teamB_image };
+
+      newMatches.push({
+        id: nextId++,
+        round: nextRound,
+        status: 'active',
+        teamA: winner1.team,
+        teamA_image: winner1.img,
+        teamB: winner2.team,
+        teamB_image: winner2.img,
+        votesA: 0,
+        votesB: 0
+      });
+    }
+
+    // Insertamos los nuevos partidos en la BD
+    await Match.insertMany(newMatches);
+    
+    // Actualizamos la ronda global
+    config.currentRound = nextRound;
+    // Opcional: Reiniciar el temporizador automáticamente para la nueva fase (+7 días)
+    config.timerEndDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    await config.save();
+
+    // Le decimos a todo el mundo que recargue los datos
+    const allMatches = await Match.find().sort({ id: 1 });
+    io.emit('initialData', allMatches);
+    io.emit('timerUpdate', config.timerEndDate);
+
+    res.json({ message: 'Fase avanzada correctamente', nextRound });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Error al avanzar de fase' });
+  }
+});
+
+// =========================================
+// 4. LÓGICA DE SOCKETS Y VOTOS
+// =========================================
+io.on('connection', async (socket) => {
+  const userIp = socket.handshake.address;
+  console.log(`🟢 Nuevo usuario: ${socket.id} (IP: ${userIp})`);
+
+  // 1. Enviamos los partidos actuales desde la BD
+  const matches = await Match.find().sort({ id: 1 });
+  socket.emit('initialData', matches);
+
+  // 2. NUEVO: Buscamos qué ha votado ya esta IP y se lo mandamos al frontend
+  const userPreviousVotes = await Vote.find({ userIp });
+  const votesMap = {};
+  userPreviousVotes.forEach(vote => {
+    votesMap[vote.matchId] = vote.teamVoted;
+  });
+  socket.emit('yourVotes', votesMap);
+
+  // 3. Lógica de cuando el usuario hace clic en votar
+  socket.on('vote', async ({ matchId, team }) => {
+    try {
+      // PROTECCIÓN DE TIEMPO: Comprobamos si el temporizador ha expirado
+      const config = await Config.findOne({ key: 'global_settings' });
+      const now = new Date();
+      const timerEnd = new Date(config.timerEndDate);
+      
+      // Si la fecha actual es mayor a la del límite, ignoramos el voto automáticamente
+      if (now > timerEnd) return;
+      const existingVote = await Vote.findOne({ matchId, userIp });
+      const match = await Match.findOne({ id: matchId });
+
+      if (!match) return;
+
+      if (existingVote) {
+        if (existingVote.teamVoted !== team) {
+          if (existingVote.teamVoted === 'teamA') match.votesA = Math.max(0, match.votesA - 1);
+          if (existingVote.teamVoted === 'teamB') match.votesB = Math.max(0, match.votesB - 1);
+          
+          if (team === 'teamA') match.votesA += 1;
+          if (team === 'teamB') match.votesB += 1;
+          
+          existingVote.teamVoted = team;
+          await existingVote.save();
+        }
+      } else {
+        if (team === 'teamA') match.votesA += 1;
+        if (team === 'teamB') match.votesB += 1;
+        await Vote.create({ matchId, userIp, teamVoted: team });
+      }
+
+      await match.save();
+      io.emit('matchUpdate', match);
+
+    } catch (error) {
+      console.error('Error procesando el voto:', error);
+    }
+  });
+
+  socket.on('disconnect', () => {
+    console.log(`🔴 Usuario desconectado: ${socket.id}`);
+  });
+});
+
+// INICIAR SERVIDOR
+const PORT = 3000;
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`🚀 Backend funcionando en el puerto ${PORT}`);
+});
