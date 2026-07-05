@@ -9,6 +9,9 @@ import { v2 as cloudinary } from 'cloudinary';
 import { CloudinaryStorage } from 'multer-storage-cloudinary';
 import cors from 'cors';
 import path from 'path';
+// === INICIO MODO SIMULACIÓN (borrar esta línea + backend/simulation.js para quitar la función) ===
+import { createSimulationRouter } from './simulation.js';
+// === FIN MODO SIMULACIÓN ===
 
 // Cargar las variables del archivo .env
 dotenv.config();
@@ -204,85 +207,101 @@ app.put('/api/config/timer', async (req, res) => {
   }
 });
 
+// Orden de las fases del torneo (también reutilizado por el modo simulación)
+const ROUND_ORDER = ['dieciseisavos', 'octavos', 'cuartos', 'semifinales', 'final'];
+
+// Lógica de avance de fase, extraída a función para poder reutilizarla
+// tanto desde el endpoint HTTP de abajo como desde backend/simulation.js
+async function advanceRound() {
+  const config = await Config.findOne({ key: 'global_settings' });
+  const currentRound = config.currentRound;
+
+  // Obtenemos los partidos activos de la ronda actual
+  const currentMatches = await Match.find({ round: currentRound, status: 'active' }).sort({ id: 1 });
+
+  if (currentMatches.length === 0) {
+    const err = new Error('No hay partidos activos para avanzar');
+    err.status = 400;
+    throw err;
+  }
+
+  const currentRoundIndex = ROUND_ORDER.indexOf(currentRound);
+
+  if (currentRoundIndex >= ROUND_ORDER.length - 1) {
+    const err = new Error('Ya estamos en la final');
+    err.status = 400;
+    throw err;
+  }
+  const nextRound = ROUND_ORDER[currentRoundIndex + 1];
+
+  // 1. Congelar los partidos actuales
+  await Match.updateMany({ round: currentRound }, { status: 'finished' });
+
+  // 2. Calcular ganadores y generar los nuevos cruces
+  const newMatches = [];
+  // Calculamos el ID para los nuevos partidos (el último ID + 1)
+  let nextId = currentMatches[currentMatches.length - 1].id + 1;
+
+  for (let i = 0; i < currentMatches.length; i += 2) {
+    const match1 = currentMatches[i];
+    const match2 = currentMatches[i + 1];
+
+    // Si por lo que sea hay impares (no debería), paramos
+    if (!match2) break;
+
+    // Determinar ganadores (si hay empate, pasa el A por defecto, o puedes meter lógica de desempate)
+    const winner1 = match1.votesA >= match1.votesB
+      ? { team: match1.teamA, img: match1.teamA_image }
+      : { team: match1.teamB, img: match1.teamB_image };
+
+    const winner2 = match2.votesA >= match2.votesB
+      ? { team: match2.teamA, img: match2.teamA_image }
+      : { team: match2.teamB, img: match2.teamB_image };
+
+    newMatches.push({
+      id: nextId++,
+      round: nextRound,
+      status: 'active',
+      teamA: winner1.team,
+      teamA_image: winner1.img,
+      teamB: winner2.team,
+      teamB_image: winner2.img,
+      votesA: 0,
+      votesB: 0
+    });
+  }
+
+  // Insertamos los nuevos partidos en la BD
+  await Match.insertMany(newMatches);
+
+  // Actualizamos la ronda global
+  config.currentRound = nextRound;
+  // Opcional: Reiniciar el temporizador automáticamente para la nueva fase (+7 días)
+  config.timerEndDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  await config.save();
+
+  // Le decimos a todo el mundo que recargue los datos
+  const allMatches = await Match.find().sort({ id: 1 });
+  io.emit('initialData', allMatches);
+  io.emit('timerUpdate', config.timerEndDate);
+
+  return { nextRound };
+}
+
 // AVANZAR DE FASE MÁGICAMENTE
 app.post('/api/config/advance', async (req, res) => {
   try {
-    const config = await Config.findOne({ key: 'global_settings' });
-    const currentRound = config.currentRound;
-    
-    // Obtenemos los partidos activos de la ronda actual
-    const currentMatches = await Match.find({ round: currentRound, status: 'active' }).sort({ id: 1 });
-    
-    if (currentMatches.length === 0) {
-      return res.status(400).json({ error: 'No hay partidos activos para avanzar' });
-    }
-
-    const orderOfRounds = ['dieciseisavos', 'octavos', 'cuartos', 'semifinales', 'final'];
-    const currentRoundIndex = orderOfRounds.indexOf(currentRound);
-    
-    if (currentRoundIndex >= orderOfRounds.length - 1) {
-      return res.status(400).json({ error: 'Ya estamos en la final' });
-    }
-    const nextRound = orderOfRounds[currentRoundIndex + 1];
-
-    // 1. Congelar los partidos actuales
-    await Match.updateMany({ round: currentRound }, { status: 'finished' });
-
-    // 2. Calcular ganadores y generar los nuevos cruces
-    const newMatches = [];
-    // Calculamos el ID para los nuevos partidos (el último ID + 1)
-    let nextId = currentMatches[currentMatches.length - 1].id + 1;
-
-    for (let i = 0; i < currentMatches.length; i += 2) {
-      const match1 = currentMatches[i];
-      const match2 = currentMatches[i + 1];
-      
-      // Si por lo que sea hay impares (no debería), paramos
-      if (!match2) break; 
-
-      // Determinar ganadores (si hay empate, pasa el A por defecto, o puedes meter lógica de desempate)
-      const winner1 = match1.votesA >= match1.votesB 
-        ? { team: match1.teamA, img: match1.teamA_image } 
-        : { team: match1.teamB, img: match1.teamB_image };
-        
-      const winner2 = match2.votesA >= match2.votesB 
-        ? { team: match2.teamA, img: match2.teamA_image } 
-        : { team: match2.teamB, img: match2.teamB_image };
-
-      newMatches.push({
-        id: nextId++,
-        round: nextRound,
-        status: 'active',
-        teamA: winner1.team,
-        teamA_image: winner1.img,
-        teamB: winner2.team,
-        teamB_image: winner2.img,
-        votesA: 0,
-        votesB: 0
-      });
-    }
-
-    // Insertamos los nuevos partidos en la BD
-    await Match.insertMany(newMatches);
-    
-    // Actualizamos la ronda global
-    config.currentRound = nextRound;
-    // Opcional: Reiniciar el temporizador automáticamente para la nueva fase (+7 días)
-    config.timerEndDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await config.save();
-
-    // Le decimos a todo el mundo que recargue los datos
-    const allMatches = await Match.find().sort({ id: 1 });
-    io.emit('initialData', allMatches);
-    io.emit('timerUpdate', config.timerEndDate);
-
+    const { nextRound } = await advanceRound();
     res.json({ message: 'Fase avanzada correctamente', nextRound });
-
   } catch (error) {
     console.error(error);
-    res.status(500).json({ error: 'Error al avanzar de fase' });
+    res.status(error.status || 500).json({ error: error.message || 'Error al avanzar de fase' });
   }
 });
+
+// === INICIO MODO SIMULACIÓN (borrar este bloque + backend/simulation.js para quitar la función) ===
+app.use('/api/simulation', createSimulationRouter({ Match, Vote, Config, io, advanceRound, ROUND_ORDER, mongoose }));
+// === FIN MODO SIMULACIÓN ===
 
 // =========================================
 // 4. LÓGICA DE SOCKETS Y VOTOS
