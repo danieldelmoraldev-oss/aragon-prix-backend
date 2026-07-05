@@ -5,11 +5,18 @@ import mongoose from 'mongoose';
 import dotenv from 'dotenv';
 // NUEVAS IMPORTACIONES PARA LAS IMÁGENES:
 import multer from 'multer';
+import { v2 as cloudinary } from 'cloudinary';
+import { CloudinaryStorage } from 'multer-storage-cloudinary';
 import cors from 'cors';
 import path from 'path';
 
 // Cargar las variables del archivo .env
 dotenv.config();
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
 
 const app = express();
 const server = http.createServer(app);
@@ -19,22 +26,15 @@ app.use(cors());
 // Permitir que el servidor entienda datos JSON en las peticiones
 app.use(express.json()); 
 
-// Hacer que la carpeta 'uploads' sea pública para que React pueda ver las fotos
-app.use('/uploads', express.static('uploads'));
-
 // =========================================
 // CONFIGURACIÓN DE MULTER (Subida de imágenes)
 // =========================================
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    // Las fotos irán a la carpeta que acabamos de crear
-    cb(null, 'uploads/'); 
+const storage = new CloudinaryStorage({
+  cloudinary,
+  params: {
+    folder: 'aragon-prix',
+    allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
   },
-  filename: (req, file, cb) => {
-    // Le ponemos la fecha en milisegundos delante al nombre del archivo
-    // Esto evita que si subes dos fotos que se llamen "plaza.jpg", una machaque a la otra
-    cb(null, Date.now() + '-' + file.originalname.replace(/\s+/g, '-'));
-  }
 });
 
 const upload = multer({ storage });
@@ -47,7 +47,9 @@ app.post('/api/upload', upload.single('image'), (req, res) => {
   
   // Le devolvemos al frontend la ruta donde se ha guardado la foto
   // Ejemplo: /uploads/1691234567-mifiesta.jpg
-  res.json({ imageUrl: `/uploads/${req.file.filename}` });
+  res.json({
+    imageUrl: req.file.path
+});
 });
 
 const io = new Server(server, {
