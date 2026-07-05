@@ -9,6 +9,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import { CloudinaryStorage } from 'multer-storage-cloudinary';
 import cors from 'cors';
 import path from 'path';
+import crypto from 'crypto';
 // === INICIO MODO SIMULACIÓN (borrar esta línea + backend/simulation.js para quitar la función) ===
 import { createSimulationRouter } from './simulation.js';
 // === FIN MODO SIMULACIÓN ===
@@ -105,39 +106,49 @@ const Config = mongoose.model('Config', configSchema);
 // =========================================
 // 3. INICIALIZAR DATOS (Si la BD está vacía)
 // =========================================
+
+// Extraídas a funciones reutilizables también por /api/admin/reset-tournament
+async function createInitialMatches() {
+  console.log('⚙️ Creando los 16 partidos de dieciseisavos (32 pueblos) en la BD...');
+  const initialMatches = [];
+  let idCounter = 1;
+  for (let i = 1; i <= 32; i += 2) {
+    initialMatches.push({
+      id: idCounter++,
+      round: 'dieciseisavos',
+      status: 'active',
+      teamA: `Pueblo ${i}`,
+      teamB: `Pueblo ${i + 1}`,
+      votesA: 0,
+      votesB: 0
+    });
+  }
+  await Match.insertMany(initialMatches);
+  console.log('✅ Partidos iniciales creados.');
+}
+
+async function createInitialConfig() {
+  console.log('⚙️ Creando configuración global...');
+  await Config.create({
+    key: 'global_settings',
+    currentRound: 'dieciseisavos',
+    // Por defecto, ponemos que el temporizador acabe en 7 días
+    timerEndDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+  });
+  console.log('✅ Configuración creada.');
+}
+
 async function initDB() {
   // Inicializar Partidos
   const countMatches = await Match.countDocuments();
   if (countMatches === 0) {
-    console.log('⚙️ Creando los 16 partidos de dieciseisavos (32 pueblos) en la BD...');
-    const initialMatches = [];
-    let idCounter = 1;
-    for (let i = 1; i <= 32; i += 2) {
-      initialMatches.push({
-        id: idCounter++,
-        round: 'dieciseisavos',
-        status: 'active',
-        teamA: `Pueblo ${i}`,
-        teamB: `Pueblo ${i + 1}`,
-        votesA: 0,
-        votesB: 0
-      });
-    }
-    await Match.insertMany(initialMatches);
-    console.log('✅ Partidos iniciales creados.');
+    await createInitialMatches();
   }
 
   // Inicializar Configuración Global
   const countConfig = await Config.countDocuments();
   if (countConfig === 0) {
-    console.log('⚙️ Creando configuración global...');
-    await Config.create({
-      key: 'global_settings',
-      currentRound: 'dieciseisavos',
-      // Por defecto, ponemos que el temporizador acabe en 7 días
-      timerEndDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) 
-    });
-    console.log('✅ Configuración creada.');
+    await createInitialConfig();
   }
 }
 initDB();
@@ -174,6 +185,73 @@ app.put('/api/matches/:id', async (req, res) => {
     res.json(updatedMatch);
   } catch (error) {
     res.status(500).json({ error: 'Error guardando el partido' });
+  }
+});
+
+// Guarda una copia permanente del torneo actual (matches/votes/config) en
+// colecciones "_archive" antes de resetear, por si se quiere sacar
+// estadísticas más adelante. No se sobrescribe nunca: cada reset añade sus
+// propios documentos etiquetados con resetId/archivedAt, se acumulan todos.
+async function archiveTournamentBeforeReset() {
+  const db = mongoose.connection.db;
+  const resetId = crypto.randomUUID();
+  const archivedAt = new Date();
+
+  const [matchesDocs, votesDocs, configDocs] = await Promise.all([
+    db.collection('matches').find({}).toArray(),
+    db.collection('votes').find({}).toArray(),
+    db.collection('configs').find({}).toArray()
+  ]);
+
+  const tagAndStrip = (docs) => docs.map(({ _id, ...rest }) => ({ ...rest, resetId, archivedAt }));
+
+  if (matchesDocs.length > 0) await db.collection('matches_archive').insertMany(tagAndStrip(matchesDocs));
+  if (votesDocs.length > 0) await db.collection('votes_archive').insertMany(tagAndStrip(votesDocs));
+  if (configDocs.length > 0) await db.collection('config_archive').insertMany(tagAndStrip(configDocs));
+
+  return { resetId, archivedAt, matchesArchived: matchesDocs.length, votesArchived: votesDocs.length };
+}
+
+// Resetear el torneo por completo: borra partidos/votos/config reales y
+// vuelve a crear únicamente los 16 partidos iniciales de dieciseisavos.
+// Acción permanente e independiente del Modo Simulación.
+app.post('/api/admin/reset-tournament', async (req, res) => {
+  try {
+    const archive = await archiveTournamentBeforeReset();
+
+    await Match.deleteMany({});
+    await Vote.deleteMany({});
+    await Config.deleteMany({});
+    await createInitialMatches();
+    await createInitialConfig();
+
+    // Por seguridad, si quedaba una simulación a medias colgando, la limpiamos
+    // también (sin depender de simulation.js: si no existen, no pasa nada).
+    const db = mongoose.connection.db;
+    for (const name of ['matches_backup', 'votes_backup', 'config_backup']) {
+      const existing = await db.listCollections({ name }).toArray();
+      if (existing.length > 0) await db.collection(name).drop();
+    }
+    await db.collection('simulationstates').updateOne(
+      { key: 'simulation_state' },
+      { $set: { active: false, backedUpAt: null } },
+      { upsert: true }
+    );
+
+    const allMatches = await Match.find().sort({ id: 1 });
+    const config = await Config.findOne({ key: 'global_settings' });
+    io.emit('initialData', allMatches);
+    io.emit('timerUpdate', config.timerEndDate);
+
+    res.json({
+      message: 'Torneo reseteado correctamente',
+      archivedAt: archive.archivedAt,
+      matchesArchived: archive.matchesArchived,
+      votesArchived: archive.votesArchived
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ error: 'Error reseteando el torneo' });
   }
 });
 // =========================================
